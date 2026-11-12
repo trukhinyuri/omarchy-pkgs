@@ -9,7 +9,7 @@
 pkgbase=linux-omarchy-aarch64
 _kernel=linux-omarchy
 pkgver=7.3
-pkgrel=52
+pkgrel=53
 # NVIDIA's open kernel modules ship prebuilt as $_kernel-nvidia-open, built in
 # this recipe so every kernel lands with modules for it and nobody compiles
 # them through DKMS on a kernel update. Keep this version and the patches in
@@ -582,6 +582,7 @@ source=(
   nvidia-0007-train-a-tunnelled-link-again-when-the-sink-cannot-decode-it.patch
   nvidia-0008-free-the-semaphore-surface-callback-when-the-waiter-is-already-signalled.patch
   nvidia-0009-report-usb-c-connectors-as-displayport.patch
+  nvidia-0010-nvkms-kapi-stitch-2x1-displayid-tiled-sst-displays.patch
 )
 source_aarch64=(config.aarch64)
 validpgpkeys=(
@@ -1181,7 +1182,8 @@ sha256sums=('87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953'
             '711adc7dd3a20947bd4d6fc6da25cbb02917ccd6b8f83cd50dc8baca047e3171'
             'ae5730ccf495854bad7f3f7459be1eb7bdb6b38b74fcbb133451cf151fbac14b'
             '54c6946021f3e49ca4dc9744898b6f7691ab7191592f76e4abe14cb1a4c0c03e'
-            '1832f3d5393980ff380cd0660601a8d16c0a7870b79caa1cdadbef7cd0aaf592')
+            '1832f3d5393980ff380cd0660601a8d16c0a7870b79caa1cdadbef7cd0aaf592'
+            '0fe795cf3c7c3df2914e0e99caf7869ae2d98c16b6ddafc606dac03a8fe84866')
 sha256sums_aarch64=('2aac178b6c905bc242a22c2b00a286ccb11d7881a5fbc3fba8d50bfe466be8e9')
 b2sums=('b7fb8c74de664fdd0cd7b42afff2720bda5c4bdb2ffffa80a745c5fecd029c6fe739a3ecbdaa5c5e27194a8acb9bf861271e7bafe6eb475bb3ccd6862e4caf60'
         'SKIP'
@@ -1775,7 +1777,8 @@ b2sums=('b7fb8c74de664fdd0cd7b42afff2720bda5c4bdb2ffffa80a745c5fecd029c6fe739a3e
         '6eba95a46205c20a582e10054b3b23694053145bf9a98cf86cc4ae81ae4533a7e5aa028bda56b50bbd4b921e130d77ca27418ead5e8d6ee01886ee7c221d016b'
         '4426d029431f76e9eb4f607616c7107f1f8fb9c4ec1dbd8f74ded6945cedd99d8af79f0037846c99b3aad15889439e0e0040e0d44724ad78811bee7dd4ffe465'
         'b2841f9381a41c9a708377cd00a3bc0fe8ab3cf1ef89bf53cbff9aff82875a3bd0afd6e69b87cb3fa7c832fac0a60b8ec0b993ff4f98218c7f95434abcb37af5'
-        '6b7fe2022f125e1c59f9645730cac87a3258e9f2210c19ff1f82022ea644ec1242ba9444e59e64f2e4e30f0c579f4ae2e05e119b30cb4d2564e270690373c906')
+        '6b7fe2022f125e1c59f9645730cac87a3258e9f2210c19ff1f82022ea644ec1242ba9444e59e64f2e4e30f0c579f4ae2e05e119b30cb4d2564e270690373c906'
+        '2ac3a1e5d4a2db278174370c8bbb46994461f6f1a5f3e3a02ac445857e903ecfea72eb29516877db09f0ec70e501dc4f4de7bc8bc96aa55e83afb52aa0ef5883')
 b2sums_aarch64=('837d70500673d40b707206d7937d80b22177959b8e664cbd0d8c0c00d80f10f2345bcbd394cc22d993e7e07097989648b54be6bc338539e1041ac276221e048d')
 
 # https://www.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc

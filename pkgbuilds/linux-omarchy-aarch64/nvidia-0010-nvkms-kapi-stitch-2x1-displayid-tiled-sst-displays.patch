@@ -1,0 +1,955 @@
+From 6fd593290bb0f209a060062da7913bbd9b1a6639 Mon Sep 17 00:00:00 2001
+From: Yuri Trukhin <yuri@trukhin.com>
+Date: Thu, 12 Nov 2026 03:48:06 +0100
+Subject: [PATCH] nvkms-kapi: stitch 2x1 DisplayID tiled SST displays across
+ two heads
+
+Dual-link SST 5K DisplayID tiled monitors such as the Apple Studio Display
+expose two 2560x2880@60 SST tiles (tile (0,0) and tile (1,0)) over two HBR2
+Thunderbolt/USB4 DisplayPort tunnels, plus a single-tile 5120x2880@60
+fallback timing on tile (0,0). When a Wayland/KMS compositor disables the
+secondary tile connector and drives tile (0,0) at 5120x2880@60 on a single
+head, a single HBR2 x4 link (17.28 Gbps) cannot carry 24bpp or 30bpp and
+downgrades output color depth to 18bpp (6bpc).
+
+Cache per-display DisplayID v1.x/v2.0 tile topology in NvKmsKapiDevice
+during getStaticDisplayInfo() and getDynamicDisplayInfo(). When KmsSetMode()
+receives a 2*tileWidth x tileHeight mode on tile (0,0) of a single-enclosure
+bezel-free 2x1 SST tiled display while sibling tile (1,0) is connected and
+unclaimed and a free KAPI head is available:
+- look up sibling tile (1,0)'s validated native tileWidth x tileHeight mode
+  (2560x2880@60, 482.4 MHz -> 14.472 Gbps at 30bpp 4:4:4 <= 17.28 Gbps HBR2),
+- program both the primary head (viewport +0) and companion head (viewport
+  +tileWidth, cursor -tileWidth, acquire-only sync without duplicate flip
+  completion notifications) at the per-tile native mode,
+- commit companion head tracking only when commit == NV_TRUE succeeds,
+  mirroring subsequent KmsFlip() updates (layers, cursor, LUTs, CTM, HDR,
+  and colorimetry) to the companion head and shutting the companion head
+  down cleanly on DPMS off, unplug, or switch to a non-stitched mode.
+
+Gate two-head stitching on the nvidia_modeset.stitch_tiled_sst boolean
+module parameter (default true; 0 disables stitching and falls back to
+tile (0,0)).
+---
+ .../nvidia-modeset/nvidia-modeset-linux.c     |  10 +
+ .../nvidia-modeset-os-interface.h             |   1 +
+ .../kapi/include/nvkms-kapi-internal.h        |  32 +
+ src/nvidia-modeset/kapi/src/nvkms-kapi.c      | 660 +++++++++++++++++-
+ .../include/nvidia-modeset-os-interface.h     |   1 +
+ 5 files changed, 699 insertions(+), 5 deletions(-)
+
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+index 62986c4..671a09a 100644
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+@@ -104,6 +104,11 @@ module_param_named(debug_force_color_space, debug_force_color_space, uint, 0444)
+ static bool enable_overlay_layers = true;
+ module_param_named(enable_overlay_layers, enable_overlay_layers, bool, 0444);
+ 
++MODULE_PARM_DESC(stitch_tiled_sst,
++                 "Stitch 2x1 single-enclosure DisplayID tiled SST displays across two KAPI heads");
++static bool stitch_tiled_sst = true;
++module_param_named(stitch_tiled_sst, stitch_tiled_sst, bool, 0444);
++
+ /* These parameters are used for fault injection tests.  Normally the defaults
+  * should be used. */
+ MODULE_PARM_DESC(fail_malloc, "Fail the Nth call to nvkms_alloc");
+@@ -284,6 +289,11 @@ NvBool nvkms_enable_overlay_layers(void)
+     return enable_overlay_layers;
+ }
+ 
++NvBool nvkms_stitch_tiled_sst(void)
++{
++    return stitch_tiled_sst;
++}
++
+ NvBool nvkms_debug_logging(void)
+ {
+     return debug != 0;
+diff --git a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+index dc33314..e773bc9 100644
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+@@ -128,6 +128,7 @@ NvU32 nvkms_max_output_color_bpc(void);
+ NvBool nvkms_opportunistic_display_sync(void);
+ enum NvKmsDebugForceColorSpace nvkms_debug_force_color_space(void);
+ NvBool nvkms_enable_overlay_layers(void);
++NvBool nvkms_stitch_tiled_sst(void);
+ NvBool nvkms_debug_logging(void);
+ void nvkms_extcon_report_hdmi(NvBool state);
+ void nvkms_extcon_report_hdmi_audio(NvBool state);
+diff --git a/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h b/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
+index 3be0b38..071f115 100644
+--- a/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
++++ b/src/nvidia-modeset/kapi/include/nvkms-kapi-internal.h
+@@ -67,6 +67,29 @@ enum NvKmsKapiSemaphoreValues {
+     NVKMS_KAPI_SEMAPHORE_VALUE_READY = 0xf473f473,
+ };
+ 
++#define NVKMS_KAPI_INVALID_HEAD 0xffffffffU
++
++struct NvKmsKapiDpyTileState {
++    NvKmsKapiDisplay handle;
++    NvU32 headMask;
++    NvBool staticValid;
++    NvBool isDpMST;
++    NvBool connected;
++    NvBool hasTileInfo;
++    NvU8 didVersion;
++    NvBool singleEnclosure;
++    NvBool hasBezelInfo;
++    NvU32 tileRows;
++    NvU32 tileCols;
++    NvU32 tileX;
++    NvU32 tileY;
++    NvU32 tileWidth;
++    NvU32 tileHeight;
++    NvU32 topoVendorId;
++    NvU32 topoProductId;
++    NvU32 topoSerialNumber;
++};
++
+ struct NvKmsKapiNisoSurface {
+     NvU32 hRmHandle;
+     NvKmsSurfaceHandle hKmsHandle;
+@@ -136,6 +159,7 @@ struct NvKmsKapiDevice {
+         NvBool supportsColorPassthrough;
+ 
+         NvBool supportsFlipSynchronizedInfoframes;
++        NvBool supportsIndependentAcqRelSemaphore;
+     } caps;
+ 
+     NvU64 supportedSurfaceMemoryFormats[NVKMS_KAPI_LAYER_MAX];
+@@ -161,6 +185,14 @@ struct NvKmsKapiDevice {
+ 
+     NvU64 vtFbBaseAddress;
+     NvU64 vtFbSize;
++
++    struct NvKmsKapiDpyTileState dpyTileState[NV_DPY_ID_MAX_DPYS_IN_LIST];
++
++    NvU32 clientHeadDpyMask[NVKMS_KAPI_MAX_HEADS];
++    NvBool clientHeadActive[NVKMS_KAPI_MAX_HEADS];
++    NvU32 companionHead[NVKMS_KAPI_MAX_HEADS];
++    NvKmsKapiDisplay companionDisplay[NVKMS_KAPI_MAX_HEADS];
++    NvU32 companionTileWidth[NVKMS_KAPI_MAX_HEADS];
+ };
+ 
+ struct NvKmsKapiMemory {
+diff --git a/src/nvidia-modeset/kapi/src/nvkms-kapi.c b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+index 91b619e..76f5a1e 100644
+--- a/src/nvidia-modeset/kapi/src/nvkms-kapi.c
++++ b/src/nvidia-modeset/kapi/src/nvkms-kapi.c
+@@ -38,6 +38,7 @@
+ #include "nvkms-kapi-internal.h"
+ #include "nvkms-kapi-notifiers.h"
+ 
++#include <timing/nvtiming.h>
+ #include "nv_smg.h"
+ 
+ #include <class/cl0000.h> /* NV01_ROOT/NV01_NULL_OBJECT */
+@@ -62,6 +63,20 @@
+ 
+ ct_assert(NVKMS_KAPI_LAYER_PRIMARY_IDX == NVKMS_MAIN_LAYER);
+ ct_assert(NVKMS_KAPI_LAYER_MAX == NVKMS_MAX_LAYERS_PER_HEAD);
++ct_assert(NVKMS_KAPI_MAX_HEADS * 2 <= NV_MAX_FLIP_REQUEST_HEADS);
++
++static void ResetTiledCompanionState(struct NvKmsKapiDevice *device)
++{
++    NvU32 head;
++
++    for (head = 0; head < NVKMS_KAPI_MAX_HEADS; head++) {
++        device->clientHeadDpyMask[head] = 0;
++        device->clientHeadActive[head] = NV_FALSE;
++        device->companionHead[head] = NVKMS_KAPI_INVALID_HEAD;
++        device->companionDisplay[head] = 0;
++        device->companionTileWidth[head] = 0;
++    }
++}
+ 
+ /* XXX Move to NVKMS */
+ #define NV_EVO_PITCH_ALIGNMENT 0x100
+@@ -518,6 +533,10 @@ static NvBool KmsAllocateDevice(struct NvKmsKapiDevice *device)
+     device->caps.supportsColorPassthrough =
+         paramsAlloc->reply.supportsColorPassthrough;
+ 
++    device->caps.supportsIndependentAcqRelSemaphore =
++        paramsAlloc->reply.supportsIndependentAcqRelSemaphore;
++
++    ResetTiledCompanionState(device);
+     /* XXX Add LUT support */
+ 
+     device->numHeads = paramsAlloc->reply.numHeads;
+@@ -1007,6 +1026,8 @@ static void ReleaseOwnership(struct NvKmsKapiDevice *device)
+     nvkms_ioctl_from_kapi(device->pKmsOpen,
+                           NVKMS_IOCTL_RELEASE_OWNERSHIP,
+                           &paramsRelease, sizeof(paramsRelease));
++
++    ResetTiledCompanionState(device);
+ }
+ 
+ static NvBool GrantPermissions
+@@ -1470,11 +1491,117 @@ static NvBool GetStaticDisplayInfo
+     info->internal = paramsDpyStatic.reply.mobileInternal;
+     info->headMask = paramsDpyStatic.reply.headMask;
+     info->isDpMST = paramsDpyStatic.reply.isDpMST;
++
++    if (nvPopCount32(display) == 1) {
++        const NvU32 dpyIdx = nvDpyIdToIndex(nvNvU32ToDpyId(display));
++
++        if (dpyIdx < ARRAY_LEN(device->dpyTileState)) {
++            struct NvKmsKapiDpyTileState *tileState =
++                &device->dpyTileState[dpyIdx];
++
++            tileState->handle = display;
++            tileState->headMask = paramsDpyStatic.reply.headMask;
++            tileState->isDpMST = paramsDpyStatic.reply.isDpMST;
++            tileState->staticValid = NV_TRUE;
++        }
++    }
+ done:
+ 
+     return status;
+ }
+ 
++static void UpdateDpyTileState(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay display,
++    struct NvKmsQueryDpyDynamicDataReply *reply)
++{
++    struct NvKmsKapiDpyTileState *tileState;
++    NVT_EDID_INFO *pEdidInfo = NULL;
++    NvU32 dpyIdx;
++
++    if (nvPopCount32(display) != 1) {
++        return;
++    }
++
++    dpyIdx = nvDpyIdToIndex(nvNvU32ToDpyId(display));
++    if (dpyIdx >= ARRAY_LEN(device->dpyTileState)) {
++        return;
++    }
++
++    tileState = &device->dpyTileState[dpyIdx];
++    tileState->handle = display;
++    tileState->connected = reply->connected;
++    tileState->hasTileInfo = NV_FALSE;
++
++    if (!reply->connected || !reply->edid.valid ||
++        reply->edid.bufferSize == 0) {
++        return;
++    }
++
++    pEdidInfo = nvKmsKapiCalloc(1, sizeof(*pEdidInfo));
++    if (pEdidInfo == NULL) {
++        return;
++    }
++
++    if (reply->edid.isNativeDID) {
++        if (NvTiming_parseDisplayId20Info(reply->edid.buffer,
++                                          reply->edid.bufferSize,
++                                          &pEdidInfo->ext_displayid20) !=
++            NVT_STATUS_SUCCESS) {
++            goto done;
++        }
++    } else {
++        if (NvTiming_ParseEDIDInfo(reply->edid.buffer,
++                                   reply->edid.bufferSize,
++                                   pEdidInfo) != NVT_STATUS_SUCCESS) {
++            goto done;
++        }
++    }
++
++    if ((pEdidInfo->ext_displayid.tile_topology_id.vendor_id != 0) ||
++        (pEdidInfo->ext_displayid.tile_topology_id.product_id != 0) ||
++        (pEdidInfo->ext_displayid.tile_topology_id.serial_number != 0)) {
++        const NVT_DISPLAYID_INFO *did = &pEdidInfo->ext_displayid;
++
++        tileState->hasTileInfo = NV_TRUE;
++        tileState->didVersion = 1;
++        tileState->singleEnclosure = did->tile_capability.bSingleEnclosure;
++        tileState->hasBezelInfo = did->tile_capability.bHasBezelInfo;
++        tileState->tileRows = did->tile_topology.row;
++        tileState->tileCols = did->tile_topology.col;
++        tileState->tileX = did->tile_location.x;
++        tileState->tileY = did->tile_location.y;
++        tileState->tileWidth = did->native_resolution.width;
++        tileState->tileHeight = did->native_resolution.height;
++        tileState->topoVendorId = did->tile_topology_id.vendor_id;
++        tileState->topoProductId = did->tile_topology_id.product_id;
++        tileState->topoSerialNumber = did->tile_topology_id.serial_number;
++    } else if (pEdidInfo->ext_displayid20.valid_data_blocks.tiled_display_present &&
++               ((pEdidInfo->ext_displayid20.tile_topo.tile_topology_id.vendor_id != 0) ||
++                (pEdidInfo->ext_displayid20.tile_topo.tile_topology_id.product_id != 0) ||
++                (pEdidInfo->ext_displayid20.tile_topo.tile_topology_id.serial_number != 0))) {
++        const NVT_DISPLAYID_TILED_DISPLAY_TOPOLOGY *did2 =
++            &pEdidInfo->ext_displayid20.tile_topo;
++
++        tileState->hasTileInfo = NV_TRUE;
++        tileState->didVersion = 2;
++        tileState->singleEnclosure = did2->capability.bSingleEnclosure;
++        tileState->hasBezelInfo = did2->capability.bHasBezelInfo;
++        tileState->tileRows = did2->topology.row;
++        tileState->tileCols = did2->topology.col;
++        tileState->tileX = did2->location.x;
++        tileState->tileY = did2->location.y;
++        tileState->tileWidth = did2->native_resolution.width;
++        tileState->tileHeight = did2->native_resolution.height;
++        tileState->topoVendorId = did2->tile_topology_id.vendor_id;
++        tileState->topoProductId = did2->tile_topology_id.product_id;
++        tileState->topoSerialNumber = did2->tile_topology_id.serial_number;
++    }
++
++done:
++    nvKmsKapiFree(pEdidInfo);
++}
++
+ static NvBool GetDynamicDisplayInfo(
+     struct NvKmsKapiDevice *device,
+     struct NvKmsKapiDynamicDisplayParams *params)
+@@ -1551,6 +1678,8 @@ static NvBool GetDynamicDisplayInfo(
+         params->vrrSupported = vrrSupported;
+     }
+ 
++
++    UpdateDpyTileState(device, params->handle, &pParamsDpyDynamic->reply);
+ done:
+ 
+     if (pParamsDpyDynamic != NULL) {
+@@ -2620,6 +2749,145 @@ static void NvKmsKapiDisplayModeToKapi
+     timings->sizeMM.h = mode->timings.heightMM;
+ }
+ 
++static NvBool FindConnectedSiblingTileDisplay(
++    const struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay primaryDpy,
++    NvU32 reqWidth,
++    NvU32 reqHeight,
++    NvKmsKapiDisplay *pSiblingDpy,
++    NvU32 *pTileWidth,
++    NvU32 *pTileHeight,
++    NvU32 *pSiblingHeadMask)
++{
++    const struct NvKmsKapiDpyTileState *t0;
++    NvU32 primaryIdx, idx;
++
++    if (nvPopCount32(primaryDpy) != 1) {
++        return NV_FALSE;
++    }
++
++    primaryIdx = nvDpyIdToIndex(nvNvU32ToDpyId(primaryDpy));
++    if (primaryIdx >= ARRAY_LEN(device->dpyTileState)) {
++        return NV_FALSE;
++    }
++
++    t0 = &device->dpyTileState[primaryIdx];
++    if (!t0->connected || !t0->hasTileInfo ||
++        (t0->staticValid && t0->isDpMST) ||
++        !t0->singleEnclosure || t0->hasBezelInfo ||
++        (t0->tileRows != 1) || (t0->tileCols != 2) ||
++        (t0->tileX != 0) || (t0->tileY != 0) ||
++        (t0->tileWidth == 0) || (t0->tileHeight == 0) ||
++        (reqWidth != 2 * t0->tileWidth) ||
++        (reqHeight != t0->tileHeight)) {
++        return NV_FALSE;
++    }
++
++    for (idx = 0; idx < ARRAY_LEN(device->dpyTileState); idx++) {
++        const struct NvKmsKapiDpyTileState *t1 = &device->dpyTileState[idx];
++
++        if ((idx == primaryIdx) || !t1->connected || !t1->hasTileInfo ||
++            (t1->staticValid && t1->isDpMST)) {
++            continue;
++        }
++
++        if ((t1->didVersion == t0->didVersion) &&
++            (t1->topoVendorId == t0->topoVendorId) &&
++            (t1->topoProductId == t0->topoProductId) &&
++            (t1->topoSerialNumber == t0->topoSerialNumber) &&
++            t1->singleEnclosure && !t1->hasBezelInfo &&
++            (t1->tileRows == 1) && (t1->tileCols == 2) &&
++            (t1->tileX == 1) && (t1->tileY == 0) &&
++            (t1->tileWidth == t0->tileWidth) &&
++            (t1->tileHeight == t0->tileHeight) &&
++            (t1->handle != 0)) {
++            *pSiblingDpy = t1->handle;
++            *pTileWidth = t0->tileWidth;
++            *pTileHeight = t0->tileHeight;
++            *pSiblingHeadMask = t1->staticValid ?
++                t1->headMask : ((1U << device->numHeads) - 1U);
++            return NV_TRUE;
++        }
++    }
++
++    return NV_FALSE;
++}
++
++static NvBool FindSiblingTileKmsMode(
++    struct NvKmsKapiDevice *device,
++    NvKmsKapiDisplay siblingDpy,
++    NvU32 tileWidth,
++    NvU32 tileHeight,
++    NvU32 reqRefreshRate,
++    NvBool tryPmLock,
++    struct NvKmsMode *pTileMode)
++{
++    NvBool found = NV_FALSE;
++    NvBool foundPreferred = NV_FALSE;
++    NvU32 bestDiff = 0xffffffffU;
++    NvU32 modeIndex;
++
++    for (modeIndex = 0; modeIndex < 256; modeIndex++) {
++        struct NvKmsValidateModeIndexParams paramsValidate = { };
++        NvBool status;
++        NvU32 rr, diff;
++
++        paramsValidate.request.deviceHandle = device->hKmsDevice;
++        paramsValidate.request.dispHandle = device->hKmsDisp;
++        paramsValidate.request.dpyId = nvNvU32ToDpyId(siblingDpy);
++        InitNvKmsModeValidationParams(device,
++                                      &paramsValidate.request.modeValidation);
++        paramsValidate.request.modeIndex = modeIndex;
++
++        if (tryPmLock) {
++            status = nvkms_ioctl_from_kapi_try_pmlock(
++                device->pKmsOpen,
++                NVKMS_IOCTL_VALIDATE_MODE_INDEX,
++                &paramsValidate, sizeof(paramsValidate));
++        } else {
++            status = nvkms_ioctl_from_kapi(
++                device->pKmsOpen,
++                NVKMS_IOCTL_VALIDATE_MODE_INDEX,
++                &paramsValidate, sizeof(paramsValidate));
++        }
++
++        if (!status || paramsValidate.reply.end) {
++            break;
++        }
++
++        if (!paramsValidate.reply.valid) {
++            continue;
++        }
++
++        if ((paramsValidate.reply.mode.timings.hVisible != tileWidth) ||
++            (paramsValidate.reply.mode.timings.vVisible != tileHeight) ||
++            paramsValidate.reply.mode.timings.interlaced ||
++            paramsValidate.reply.mode.timings.doubleScan) {
++            continue;
++        }
++
++        rr = paramsValidate.reply.mode.timings.RRx1k;
++        diff = (reqRefreshRate == 0) ? 0 :
++               ((rr >= reqRefreshRate) ? (rr - reqRefreshRate) :
++                                         (reqRefreshRate - rr));
++
++        if ((reqRefreshRate != 0) && (diff > 1000)) {
++            continue;
++        }
++
++        if (!found || (diff < bestDiff) ||
++            ((diff == bestDiff) && paramsValidate.reply.preferredMode &&
++             !foundPreferred)) {
++            *pTileMode = paramsValidate.reply.mode;
++            bestDiff = diff;
++            foundPreferred = paramsValidate.reply.preferredMode;
++            found = NV_TRUE;
++        }
++    }
++
++    return found;
++}
++
+ static NvBool ValidateDisplayMode
+ (
+     struct NvKmsKapiDevice *device,
+@@ -2661,7 +2929,36 @@ static NvBool ValidateDisplayMode
+         return NV_FALSE;
+     }
+ 
+-    return paramsValidate.reply.valid;
++    if (paramsValidate.reply.valid) {
++        return NV_TRUE;
++    }
++
++    if (nvkms_stitch_tiled_sst() &&
++        !mode->timings.flags.interlaced && !mode->timings.flags.doubleScan) {
++        NvKmsKapiDisplay siblingDpy = 0;
++        NvU32 tileWidth = 0, tileHeight = 0, siblingHeadMask = 0;
++        struct NvKmsMode dummyTileMode;
++
++        if (FindConnectedSiblingTileDisplay(device,
++                                            display,
++                                            mode->timings.hVisible,
++                                            mode->timings.vVisible,
++                                            &siblingDpy,
++                                            &tileWidth,
++                                            &tileHeight,
++                                            &siblingHeadMask) &&
++            FindSiblingTileKmsMode(device,
++                                   siblingDpy,
++                                   tileWidth,
++                                   tileHeight,
++                                   mode->timings.refreshRate,
++                                   NV_FALSE /* tryPmLock */,
++                                   &dummyTileMode)) {
++            return NV_TRUE;
++        }
++    }
++
++    return NV_FALSE;
+ }
+ 
+ static NvBool AssignSyncObjectConfig(
+@@ -3324,16 +3621,145 @@ static NvBool GetOutputTransferFunction(
+  * Helper function to convert NvKmsKapiRequestedModeSetConfig
+  * to NvKmsSetModeParams.
+  */
++struct NvKmsKapiProposedTileState {
++    NvU32 clientHeadDpyMask[NVKMS_KAPI_MAX_HEADS];
++    NvBool clientHeadActive[NVKMS_KAPI_MAX_HEADS];
++    NvU32 companionHead[NVKMS_KAPI_MAX_HEADS];
++    NvKmsKapiDisplay companionDisplay[NVKMS_KAPI_MAX_HEADS];
++    NvU32 companionTileWidth[NVKMS_KAPI_MAX_HEADS];
++    NvBool anyStitchedInRequest;
++};
++
++static NvS16 ClampCursorCoordS16(NvS32 val)
++{
++    if (val < -32768) {
++        return -32768;
++    }
++    if (val > 32767) {
++        return 32767;
++    }
++    return (NvS16)val;
++}
++
++static void PrepareCompanionFlipCommonParams(
++    const struct NvKmsKapiDevice *device,
++    const struct NvKmsFlipCommonParams *srcFlip,
++    NvU32 tileWidth,
++    struct NvKmsFlipCommonParams *dstFlip)
++{
++    NvU32 layer;
++
++    *dstFlip = *srcFlip;
++
++    if (dstFlip->viewPortIn.specified) {
++        NvU32 shiftedX = (NvU32)srcFlip->viewPortIn.point.x + tileWidth;
++
++        dstFlip->viewPortIn.point.x =
++            (shiftedX > 0xffffU) ? 0xffffU : (NvU16)shiftedX;
++    }
++
++    if (dstFlip->cursor.positionSpecified) {
++        dstFlip->cursor.position.x =
++            ClampCursorCoordS16((NvS32)srcFlip->cursor.position.x -
++                                (NvS32)tileWidth);
++    }
++
++    for (layer = 0; layer < ARRAY_LEN(dstFlip->layer); layer++) {
++        nvkms_memset(&dstFlip->layer[layer].completionNotifier.val,
++                     0,
++                     sizeof(dstFlip->layer[layer].completionNotifier.val));
++
++        if (dstFlip->layer[layer].syncObjects.specified) {
++            if (dstFlip->layer[layer].syncObjects.val.useSyncpt) {
++                dstFlip->layer[layer].syncObjects.val.u.syncpts.requestedPostType =
++                    NVKMS_SYNCPT_TYPE_NONE;
++            } else if (device->caps.supportsIndependentAcqRelSemaphore) {
++                nvkms_memset(
++                    &dstFlip->layer[layer].syncObjects.val.u.semaphores.release,
++                    0,
++                    sizeof(dstFlip->layer[layer].syncObjects.val.u.semaphores.release));
++            } else {
++                nvkms_memset(&dstFlip->layer[layer].syncObjects.val,
++                             0,
++                             sizeof(dstFlip->layer[layer].syncObjects.val));
++            }
++        }
++    }
++}
++
+ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
+     struct NvKmsKapiDevice *device,
+     const struct NvKmsKapiRequestedModeSetConfig *requestedConfig,
+     struct NvKmsSetModeParams *params,
+-    NvBool commit)
++    NvBool commit,
++    NvBool allowTileStitch,
++    struct NvKmsKapiProposedTileState *proposedTile)
+ {
+     NvU32 dispIdx = device->dispIdx;
++    NvU32 allProposedClientDpys = 0;
++    NvU32 proposedClientOwnedHeadsMask = 0;
++    NvU32 unchangedCompanionHeadsMask = 0;
++    NvU32 reservedCompanionHeadsMask = 0;
++    NvU32 reservedCompanionDpys = 0;
+     NvU32 head;
+ 
+     nvkms_memset(params, 0, sizeof(*params));
++    nvkms_memset(proposedTile, 0, sizeof(*proposedTile));
++
++    for (head = 0; head < NVKMS_KAPI_MAX_HEADS; head++) {
++        proposedTile->companionHead[head] = NVKMS_KAPI_INVALID_HEAD;
++
++        if (head >= device->numHeads) {
++            continue;
++        }
++
++        if ((requestedConfig->headsMask & (1U << head)) != 0x0) {
++            const struct NvKmsKapiHeadModeSetConfig *hmsc =
++                &requestedConfig->headRequestedConfig[head].modeSetConfig;
++            NvU32 dpyMask = 0;
++            NvU32 i;
++
++            for (i = 0; i < hmsc->numDisplays; i++) {
++                dpyMask |= hmsc->displays[i];
++            }
++            proposedTile->clientHeadDpyMask[head] = dpyMask;
++            proposedTile->clientHeadActive[head] =
++                (hmsc->numDisplays != 0) && hmsc->bActive;
++        } else {
++            proposedTile->clientHeadDpyMask[head] =
++                device->clientHeadDpyMask[head];
++            proposedTile->clientHeadActive[head] =
++                device->clientHeadActive[head];
++        }
++
++        allProposedClientDpys |= proposedTile->clientHeadDpyMask[head];
++        if (proposedTile->clientHeadDpyMask[head] != 0) {
++            proposedClientOwnedHeadsMask |= (1U << head);
++        }
++    }
++
++    for (head = 0; head < device->numHeads && head < NVKMS_KAPI_MAX_HEADS; head++) {
++        NvU32 compHead = device->companionHead[head];
++        NvKmsKapiDisplay compDpy = device->companionDisplay[head];
++
++        if (((requestedConfig->headsMask & (1U << head)) != 0x0) ||
++            (compHead == NVKMS_KAPI_INVALID_HEAD)) {
++            continue;
++        }
++
++        if (((proposedClientOwnedHeadsMask & (1U << compHead)) != 0x0) ||
++            ((allProposedClientDpys & compDpy) != 0x0)) {
++            return NV_FALSE;
++        }
++
++        proposedTile->companionHead[head] = compHead;
++        proposedTile->companionDisplay[head] = compDpy;
++        proposedTile->companionTileWidth[head] =
++            device->companionTileWidth[head];
++        unchangedCompanionHeadsMask |= (1U << compHead);
++        reservedCompanionHeadsMask |= (1U << compHead);
++        reservedCompanionDpys |= compDpy;
++    }
+ 
+     params->request.commit = commit;
+     params->request.deviceHandle = device->hKmsDevice;
+@@ -3355,6 +3781,11 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
+             continue;
+         }
+ 
++        if ((headModeSetConfig->numDisplays == 0) &&
++            ((unchangedCompanionHeadsMask & (1U << head)) != 0x0)) {
++            continue;
++        }
++
+         params->request.disp[dispIdx].requestedHeadsBitMask |= 1 << head;
+ 
+         if (headModeSetConfig->numDisplays == 0) {
+@@ -3463,10 +3894,146 @@ static NvBool NvKmsKapiRequestedModeSetConfigToKms(
+             headModeSetConfig->postcompColorPassthrough;
+     }
+ 
++    if (allowTileStitch) {
++        for (head = 0;
++             head < device->numHeads &&
++             head < ARRAY_LEN(requestedConfig->headRequestedConfig);
++             head++) {
++            const struct NvKmsKapiHeadModeSetConfig *headModeSetConfig =
++                &requestedConfig->headRequestedConfig[head].modeSetConfig;
++            struct NvKmsSetModeOneHeadRequest *paramsHead;
++            struct NvKmsSetModeOneHeadRequest *paramsCompHead;
++            NvKmsKapiDisplay siblingDpy = 0;
++            NvU32 tileWidth = 0, tileHeight = 0, siblingHeadMask = 0;
++            NvU32 busyHeadsMask, compHead = NVKMS_KAPI_INVALID_HEAD;
++            struct NvKmsMode tileKmsMode;
++
++            if ((requestedConfig->headsMask & (1U << head)) == 0x0) {
++                continue;
++            }
++
++            if ((headModeSetConfig->numDisplays != 1) ||
++                (params->request.commit && !headModeSetConfig->bActive) ||
++                headModeSetConfig->mode.timings.flags.interlaced ||
++                headModeSetConfig->mode.timings.flags.doubleScan) {
++                continue;
++            }
++
++            if (!FindConnectedSiblingTileDisplay(
++                    device,
++                    headModeSetConfig->displays[0],
++                    headModeSetConfig->mode.timings.hVisible,
++                    headModeSetConfig->mode.timings.vVisible,
++                    &siblingDpy,
++                    &tileWidth,
++                    &tileHeight,
++                    &siblingHeadMask)) {
++                continue;
++            }
++
++            if (((allProposedClientDpys & siblingDpy) != 0x0) ||
++                ((reservedCompanionDpys & siblingDpy) != 0x0)) {
++                continue;
++            }
++
++            busyHeadsMask = proposedClientOwnedHeadsMask |
++                            reservedCompanionHeadsMask |
++                            (1U << head);
++
++            if ((device->companionHead[head] < device->numHeads) &&
++                ((busyHeadsMask & (1U << device->companionHead[head])) == 0x0) &&
++                ((siblingHeadMask & (1U << device->companionHead[head])) != 0x0)) {
++                compHead = device->companionHead[head];
++            } else {
++                NvU32 h;
++
++                for (h = device->numHeads; h > 0; h--) {
++                    NvU32 cand = h - 1;
++
++                    if ((cand < NVKMS_KAPI_MAX_HEADS) &&
++                        ((busyHeadsMask & (1U << cand)) == 0x0) &&
++                        ((siblingHeadMask & (1U << cand)) != 0x0)) {
++                        compHead = cand;
++                        break;
++                    }
++                }
++            }
++
++            if (compHead == NVKMS_KAPI_INVALID_HEAD) {
++                continue;
++            }
++
++            if (!FindSiblingTileKmsMode(
++                    device,
++                    siblingDpy,
++                    tileWidth,
++                    tileHeight,
++                    headModeSetConfig->mode.timings.refreshRate,
++                    NV_TRUE /* tryPmLock */,
++                    &tileKmsMode)) {
++                continue;
++            }
++
++            paramsHead = &params->request.disp[dispIdx].head[head];
++            paramsCompHead = &params->request.disp[dispIdx].head[compHead];
++
++            paramsHead->mode = tileKmsMode;
++            paramsHead->viewPortSizeIn.width = tileWidth;
++            paramsHead->viewPortSizeIn.height = tileHeight;
++
++            *paramsCompHead = *paramsHead;
++            paramsCompHead->dpyIdList =
++                nvAddDpyIdToEmptyDpyIdList(nvNvU32ToDpyId(siblingDpy));
++            InitNvKmsModeValidationParams(
++                device,
++                &paramsCompHead->modeValidationParams);
++            PrepareCompanionFlipCommonParams(device,
++                                             &paramsHead->flip,
++                                             tileWidth,
++                                             &paramsCompHead->flip);
++
++            /*
++             * Primary tile (0,0) may only advertise the combined 2x1 mode in
++             * its EDID while accepting the per-tile native timing advertised by
++             * tile (1,0); keep full DP bandwidth, scaler, and GPU IMP checks.
++             */
++            paramsHead->modeValidationParams.overrides |=
++                NVKMS_MODE_VALIDATION_ALLOW_NON_EDID_MODES |
++                NVKMS_MODE_VALIDATION_NO_EDID_MAX_PCLK_CHECK |
++                NVKMS_MODE_VALIDATION_NO_HORIZ_SYNC_CHECK |
++                NVKMS_MODE_VALIDATION_NO_VERT_REFRESH_CHECK;
++
++            params->request.disp[dispIdx].requestedHeadsBitMask |=
++                (1U << compHead);
++
++            proposedTile->companionHead[head] = compHead;
++            proposedTile->companionDisplay[head] = siblingDpy;
++            proposedTile->companionTileWidth[head] = tileWidth;
++            proposedTile->anyStitchedInRequest = NV_TRUE;
++            reservedCompanionHeadsMask |= (1U << compHead);
++            reservedCompanionDpys |= siblingDpy;
++        }
++    }
++
++    for (head = 0; head < device->numHeads && head < NVKMS_KAPI_MAX_HEADS; head++) {
++        NvU32 oldCompHead = device->companionHead[head];
++
++        if ((oldCompHead != NVKMS_KAPI_INVALID_HEAD) &&
++            (oldCompHead < NVKMS_KAPI_MAX_HEADS) &&
++            (proposedTile->companionHead[head] != oldCompHead) &&
++            ((proposedClientOwnedHeadsMask & (1U << oldCompHead)) == 0x0) &&
++            ((reservedCompanionHeadsMask & (1U << oldCompHead)) == 0x0)) {
++            params->request.disp[dispIdx].requestedHeadsBitMask |=
++                (1U << oldCompHead);
++            nvkms_memset(&params->request.disp[dispIdx].head[oldCompHead],
++                         0,
++                         sizeof(params->request.disp[dispIdx].head[oldCompHead]));
++        }
++    }
++
+     return NV_TRUE;
+ }
+ 
+-
+ static NvBool KmsSetMode(
+     struct NvKmsKapiDevice *device,
+     const struct NvKmsKapiRequestedModeSetConfig *requestedConfig,
+@@ -3474,6 +4041,8 @@ static NvBool KmsSetMode(
+     const NvBool commit)
+ {
+     struct NvKmsSetModeParams *params = NULL;
++    struct NvKmsKapiProposedTileState proposedTile;
++    typeof(device->layerState) savedLayerState;
+     NvBool status = NV_FALSE;
+ 
+     params = nvKmsKapiCalloc(1, sizeof(*params));
+@@ -3482,10 +4051,17 @@ static NvBool KmsSetMode(
+         goto done;
+     }
+ 
++    nvkms_memcpy(savedLayerState, device->layerState, sizeof(savedLayerState));
++
+     if (!NvKmsKapiRequestedModeSetConfigToKms(device,
+                                               requestedConfig,
+                                               params,
+-                                              commit)) {
++                                              commit,
++                                              nvkms_stitch_tiled_sst() /* allowTileStitch */,
++                                              &proposedTile)) {
++        nvkms_memcpy(device->layerState,
++                     savedLayerState,
++                     sizeof(savedLayerState));
+         goto done;
+     }
+ 
+@@ -3493,6 +4069,26 @@ static NvBool KmsSetMode(
+                                               NVKMS_IOCTL_SET_MODE,
+                                               params, sizeof(*params));
+ 
++    if (status &&
++        (params->reply.status != NVKMS_SET_MODE_STATUS_SUCCESS) &&
++        proposedTile.anyStitchedInRequest) {
++        nvkms_memcpy(device->layerState,
++                     savedLayerState,
++                     sizeof(savedLayerState));
++        if (!NvKmsKapiRequestedModeSetConfigToKms(
++                device,
++                requestedConfig,
++                params,
++                commit,
++                NV_FALSE /* allowTileStitch */,
++                &proposedTile)) {
++            goto done;
++        }
++        status = nvkms_ioctl_from_kapi_try_pmlock(device->pKmsOpen,
++                                                  NVKMS_IOCTL_SET_MODE,
++                                                  params, sizeof(*params));
++    }
++
+     replyConfig->flipResult =
+         (params->reply.status == NVKMS_SET_MODE_STATUS_SUCCESS) ?
+                                  NV_KMS_FLIP_RESULT_SUCCESS :
+@@ -3532,6 +4128,34 @@ static NvBool KmsSetMode(
+         status = NV_FALSE;
+     }
+ 
++    if (status && commit) {
++        NvU32 head;
++
++        for (head = 0; head < NVKMS_KAPI_MAX_HEADS; head++) {
++            device->clientHeadDpyMask[head] =
++                proposedTile.clientHeadDpyMask[head];
++            device->clientHeadActive[head] =
++                proposedTile.clientHeadActive[head];
++            device->companionHead[head] =
++                proposedTile.companionHead[head];
++            device->companionDisplay[head] =
++                proposedTile.companionDisplay[head];
++            device->companionTileWidth[head] =
++                proposedTile.companionTileWidth[head];
++
++            if (proposedTile.companionHead[head] != NVKMS_KAPI_INVALID_HEAD) {
++                nvKmsKapiLogDeviceDebug(
++                    device,
++                    "Stitched 2x1 tiled display on head %u + companion head %u "
++                    "(tile width %u, companion dpy 0x%08x)",
++                    head,
++                    proposedTile.companionHead[head],
++                    proposedTile.companionTileWidth[head],
++                    proposedTile.companionDisplay[head]);
++            }
++        }
++    }
++
+ done:
+ 
+     if (params != NULL) {
+@@ -3575,7 +4199,7 @@ static NvBool KmsFlip(
+     /* Allocate space for the params structure, plus space for each possible
+      * head. */
+     params = nvKmsKapiCalloc(1,
+-            sizeof(*params) + sizeof(pFlipHead[0]) * NVKMS_KAPI_MAX_HEADS);
++            sizeof(*params) + sizeof(pFlipHead[0]) * NVKMS_KAPI_MAX_HEADS * 2);
+ 
+     if (params == NULL) {
+         return NV_FALSE;
+@@ -3711,6 +4335,32 @@ static NvBool KmsFlip(
+             flipParams->postcompColorPassthrough.enabled =
+                 headModeSetConfig->postcompColorPassthrough;
+         }
++
++        if ((device->companionHead[head] != NVKMS_KAPI_INVALID_HEAD) &&
++            (device->companionHead[head] < device->numHeads) &&
++            (device->companionHead[head] < NVKMS_KAPI_MAX_HEADS)) {
++            const NvU32 compHead = device->companionHead[head];
++
++            if (!IsHeadConfigValid(
++                    params,
++                    requestedConfig,
++                    &requestedConfig->headRequestedConfig[compHead].modeSetConfig,
++                    compHead) &&
++                (params->request.numFlipHeads < (NVKMS_KAPI_MAX_HEADS * 2))) {
++                struct NvKmsFlipCommonParams *compFlipParams =
++                    &pFlipHead[params->request.numFlipHeads].flip;
++
++                pFlipHead[params->request.numFlipHeads].sd = 0;
++                pFlipHead[params->request.numFlipHeads].head = compHead;
++                params->request.numFlipHeads++;
++
++                PrepareCompanionFlipCommonParams(
++                    device,
++                    flipParams,
++                    device->companionTileWidth[head],
++                    compFlipParams);
++            }
++        }
+     }
+ 
+     if (params->request.numFlipHeads == 0) {
+diff --git a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+index dc33314..e773bc9 100644
+--- a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
++++ b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+@@ -128,6 +128,7 @@ NvU32 nvkms_max_output_color_bpc(void);
+ NvBool nvkms_opportunistic_display_sync(void);
+ enum NvKmsDebugForceColorSpace nvkms_debug_force_color_space(void);
+ NvBool nvkms_enable_overlay_layers(void);
++NvBool nvkms_stitch_tiled_sst(void);
+ NvBool nvkms_debug_logging(void);
+ void nvkms_extcon_report_hdmi(NvBool state);
+ void nvkms_extcon_report_hdmi_audio(NvBool state);
+-- 
+2.56.0
+

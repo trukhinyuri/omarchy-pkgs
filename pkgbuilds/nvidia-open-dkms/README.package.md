@@ -55,6 +55,16 @@ leaked a small slab object per frame while anything on screen moved, gigabytes
 of unreclaimable memory over a few days of uptime. nvkms now frees the record
 on that path. Keep it until NVIDIA merges the fix.
 
+And `0010-nvkms-kapi-stitch-2x1-displayid-tiled-sst-displays.patch`: dual-link
+SST 5K DisplayID tiled monitors such as the Apple Studio Display expose two
+2560x2880@60 SST tiles over two HBR2 DisplayPort tunnels plus a single-tile
+5120x2880@60 fallback timing on tile (0,0). When the compositor disables tile
+(1,0) and drives 5120x2880@60 on one head, one HBR2 link cannot carry 24bpp or
+30bpp and drops to 18bpp (6bpc). `nvkms-kapi` now stitches tile (0,0) and
+connected sibling tile (1,0) across two KAPI heads at 2560x2880@60 (30bpp
+4:4:4), gated by `nvidia_modeset.stitch_tiled_sst` (default `true`; `0`
+disables stitching and falls back to tile (0,0)).
+
 The patches are carried for ARM only (`source_aarch64`); x86_64 builds NVIDIA's sources as Arch does.
 
 Requires `[omarchy]` before `[extra]` and matching `nvidia-utils=615.78.08`. Omarchy carries the driver on both architectures; `nvidia-utils`'s README says why and what a driver update changes. Both `linux-omarchy` recipes build the same driver into their prebuilt modules, and `linux-omarchy-aarch64` copies these patches with an `nvidia-` prefix: update them in the same change (`tests/nvidia-open-lockstep.sh` checks them).
